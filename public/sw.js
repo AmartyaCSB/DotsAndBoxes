@@ -23,11 +23,22 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const stale = (await caches.keys()).filter((k) => k !== CACHE_NAME);
+    await Promise.all(stale.map((k) => caches.delete(k)));
+    await self.clients.claim();
+    // An older cache means an older worker served the pages open right now.
+    // v1 served JS cache-first, so those pages can be running a bundle that
+    // still points at the retired PartyKit host (dead game connection, blank
+    // stats). Reload them once so they pick up the current bundle. A first
+    // install has no older cache, so nothing reloads.
+    // Don't await navigate(): the reload's own request waits for this worker
+    // to finish activating, so awaiting it here deadlocks and freezes the page.
+    if (stale.length) {
+      const windows = await self.clients.matchAll({ type: 'window' });
+      for (const w of windows) w.navigate(w.url).catch(() => {});
+    }
+  })());
 });
 
 self.addEventListener('fetch', (event) => {
