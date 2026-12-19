@@ -225,3 +225,7 @@ public/dist/
 .env.local
 *.tsbuildinfo
 
+
+# Cloudflare Workers (wrangler)
+.wrangler/
+.dev.vars*

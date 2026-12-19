@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Game server only. The static frontend is deployed separately on Vercel.
+  "name": "dotsandboxes",
+  "main": "party/worker.ts",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "Main", "class_name": "DotsAndBoxes" },
+      { "name": "Stats", "class_name": "Stats" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["DotsAndBoxes", "Stats"] }
+  ],
+  "observability": { "enabled": true }
+}

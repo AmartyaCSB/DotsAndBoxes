@@ -1,4 +1,5 @@
-import type * as Party from 'partykit/server';
+import { Server } from 'partyserver';
+import type { Env } from './env';
 
 const HEARTBEAT_TTL_MS = 90_000;
 const STORAGE_KEY = 'gamesCompleted';
@@ -10,18 +11,19 @@ const ALLOWED_FETCH_ORIGINS: RegExp[] = [
   /^https?:\/\/127\.0\.0\.1(:\d+)?$/,
 ];
 
-export default class Stats implements Party.Server {
+// Singleton counter at /parties/stats/counter. Browsers may only GET it; the
+// Worker router refuses outside POSTs, so only room Durable Objects (which
+// call this object directly) can record heartbeats and finished games.
+export class Stats extends Server<Env> {
   gamesCompleted = 0;
   activeRooms = new Map<string, number>(); // roomId -> last heartbeat ts
 
-  constructor(readonly room: Party.Room) {}
-
   async onStart() {
-    const stored = await this.room.storage.get<number>(STORAGE_KEY);
+    const stored = await this.ctx.storage.get<number>(STORAGE_KEY);
     if (typeof stored === 'number') this.gamesCompleted = stored;
   }
 
-  async onRequest(req: Party.Request): Promise<Response> {
+  async onRequest(req: Request): Promise<Response> {
     const origin = req.headers.get('origin') || '';
     const corsOrigin = ALLOWED_FETCH_ORIGINS.some(p => p.test(origin)) ? origin : '';
     const corsHeaders: Record<string, string> = {
@@ -54,7 +56,7 @@ export default class Stats implements Party.Server {
       } else if (body?.type === 'game_ended' && typeof body.roomId === 'string') {
         this.activeRooms.delete(body.roomId);
         this.gamesCompleted++;
-        await this.room.storage.put(STORAGE_KEY, this.gamesCompleted);
+        await this.ctx.storage.put(STORAGE_KEY, this.gamesCompleted);
       }
       this.gcStale();
       return new Response('ok', { headers: corsHeaders });

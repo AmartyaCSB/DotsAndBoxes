@@ -5,7 +5,7 @@ Real-time multiplayer Dots and Boxes for 2–4 players. Web-only.
 ## Architecture
 
 - **Frontend:** static site (`public/`) — plain HTML + TypeScript + SVG, no framework. Bundled with esbuild to `public/dist/`. Deploys to Vercel.
-- **Backend:** PartyKit (Cloudflare Durable Objects). One DO per room, holds authoritative `GameState` in memory, broadcasts deltas over WebSocket.
+- **Backend:** [PartyServer](https://github.com/cloudflare/partykit/tree/main/packages/partyserver) on Cloudflare Workers + Durable Objects (migrated from hosted PartyKit, which shut down in October 2026). One DO per room, holds authoritative `GameState` in memory, broadcasts deltas over WebSocket.
 - **No database.** Games are ephemeral — when a room is idle for ~10 min the DO is reclaimed and state vanishes. By design.
 
 See [CLAUDE.md](./CLAUDE.md) for the full architectural rationale and conventions.
@@ -17,7 +17,10 @@ party/
   types.ts         shared types (imported by both server and client)
   game.ts          pure game logic, fully unit-testable
   game.test.ts     vitest suite
-  index.ts         PartyKit Server (lifecycle + routing only)
+  index.ts         room server, one Durable Object per room (lifecycle + routing only)
+  stats.ts         singleton games-played counter (/parties/stats/counter)
+  worker.ts        Worker entry: origin check + routePartykitRequest
+  env.ts           Worker bindings type
 public/
   index.html       landing page (create / join)
   room.html        game UI shell
@@ -28,7 +31,7 @@ public/
     lobby.ts       lobby panel renderer
     ui.ts          SVG board renderer
     url.ts         room-id, player-id helpers
-partykit.json      PartyKit config
+wrangler.jsonc     Worker + Durable Object config
 vercel.json        static deploy config
 package.json       scripts + deps
 tsconfig.json      TS config with @party/* path mapping
@@ -38,7 +41,7 @@ tsconfig.json      TS config with @party/* path mapping
 
 ```
 npm install
-npm run dev        # starts partykit dev (:1999) + esbuild watch in parallel
+npm run dev        # starts wrangler dev (:1999, also serves public/) + esbuild watch in parallel
 ```
 
 Open two browser windows at `http://localhost:1999/` to simulate two players: create a room in one, copy the link, open it in the other.
@@ -49,13 +52,14 @@ npm test           # runs the game-logic vitest suite
 
 ## Deployment
 
-### 1) PartyKit (game server)
+### 1) Cloudflare Worker (game server)
 
 ```
-npx partykit deploy
+npx wrangler login       # first time only
+npm run deploy:party     # wrangler deploy
 ```
 
-First time it'll prompt for login and return a host URL like `dotsandboxes.<yourname>.partykit.dev`. Save that.
+It prints the Worker URL, e.g. `dotsandboxes.<your-subdomain>.workers.dev`. Save the host part. Wrangler is pinned to 4.172.1 because later releases need Node ≥ 22.19.
 
 ### 2) Vercel (frontend)
 
@@ -63,7 +67,8 @@ Import the repo in Vercel. Settings:
 
 - **Build command:** `npm run build`
 - **Output directory:** `public`
-- **Environment variables:** `PARTYKIT_HOST=dotsandboxes.<yourname>.partykit.dev`
+- **Environment variables:** `PARTYKIT_HOST=dotsandboxes.<your-subdomain>.workers.dev` (the name is historical; it's the Worker host)
+- The `connect-src` in `vercel.json`'s Content-Security-Policy must allow that host (`wss://` and `https://`).
 
 Push to `main` and Vercel auto-deploys.
 

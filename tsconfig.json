@@ -22,7 +22,9 @@
     "types": ["node"]
   },
   "include": [
-    "party/**/*.ts",
+    "party/types.ts",
+    "party/game.ts",
+    "party/game.test.ts",
     "public/src/**/*.ts"
   ],
   "exclude": ["node_modules", "public/dist"]

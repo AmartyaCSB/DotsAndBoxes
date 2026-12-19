@@ -3,7 +3,7 @@ import { build } from 'esbuild';
 const host = process.env.PARTYKIT_HOST;
 if (!host) {
   console.error('PARTYKIT_HOST env var is required for production build.');
-  console.error('Set it to your deployed PartyKit URL, e.g. dotsandboxes.yourname.partykit.dev');
+  console.error('Set it to the deployed Worker host, e.g. dotsandboxes.yoursubdomain.workers.dev');
   process.exit(1);
 }
 

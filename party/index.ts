@@ -1,4 +1,5 @@
-import type * as Party from 'partykit/server';
+import { Server, type Connection } from 'partyserver';
+import type { Env } from './env';
 import * as Game from './game';
 import type {
   Envelope,
@@ -28,7 +29,7 @@ const ALARM_PERIOD_MS = 30_000;
 const EMPTY_FINISH_MS = 2 * 60_000;
 const UNDERPOPULATED_FINISH_MS = 2 * 60_000;
 
-const ALLOWED_ORIGINS: RegExp[] = [
+export const ALLOWED_ORIGINS: RegExp[] = [
   /^https:\/\/dotsandboxes\.aeonic\.earth$/,
   /^https:\/\/[a-z0-9.-]+\.vercel\.app$/,
   /^https?:\/\/localhost(:\d+)?$/,
@@ -37,32 +38,21 @@ const ALLOWED_ORIGINS: RegExp[] = [
 
 const INVALID_NAME_CHARS = /[<>\x00-\x1f\x7f]/;
 
-export default class DotsAndBoxes implements Party.Server {
+// One Durable Object per room. Origin checks for WebSocket upgrades happen in
+// the Worker router (party/worker.ts) before the request reaches this class.
+export class DotsAndBoxes extends Server<Env> {
   state: GameState = Game.createInitialState(DEFAULT_CONFIG);
   emptySince: number | null = null;
   underpopulatedSince: number | null = null;
 
-  constructor(readonly room: Party.Room) {}
-
-  // Reject WebSocket upgrades from origins we don't recognize. PartyKit's URL is
-  // public — without this, any page could open a socket and burn quota.
-  static async onBeforeConnect(req: Party.Request): Promise<Response | Request> {
-    const origin = req.headers.get('origin') || '';
-    if (!ALLOWED_ORIGINS.some(p => p.test(origin))) {
-      return new Response('Forbidden origin', { status: 403 });
-    }
-    return req;
-  }
-
-  onRequest(_req: Party.Request): Response {
+  onRequest(_req: Request): Response {
     return new Response('Method Not Allowed', { status: 405 });
   }
 
-  async onStart() {
-    await this.room.storage.setAlarm(Date.now() + ALARM_PERIOD_MS);
-  }
-
-  onConnect(conn: Party.Connection<ConnState>) {
+  // The sweeper alarm runs only while the room is in use (see onAlarm), so it
+  // is armed on connect rather than in onStart: an alarm wake-up also runs
+  // onStart, which would otherwise re-arm it forever.
+  async onConnect(conn: Connection<ConnState>) {
     conn.setState({
       playerId: '',
       lastSeenAt: Date.now(),
@@ -71,9 +61,15 @@ export default class DotsAndBoxes implements Party.Server {
       violations: 0,
     });
     this.emptySince = null;
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(Date.now() + ALARM_PERIOD_MS);
+    }
   }
 
-  onMessage(raw: string, sender: Party.Connection<ConnState>) {
+  onMessage(sender: Connection<ConnState>, raw: string | ArrayBuffer | ArrayBufferView) {
+    if (typeof raw !== 'string') {
+      return this.sendError(sender, ERROR_CODES.BAD_REQUEST, 'expected text frame');
+    }
     if (!this.consumeToken(sender)) return;  // dropped due to rate limit
     if (typeof raw === 'string' && raw.length > 4096) {
       return this.sendError(sender, ERROR_CODES.BAD_REQUEST, 'message too large');
@@ -103,7 +99,7 @@ export default class DotsAndBoxes implements Party.Server {
     }
   }
 
-  onClose(conn: Party.Connection<ConnState>) {
+  onClose(conn: Connection<ConnState>) {
     const playerId = conn.state?.playerId;
     if (!playerId) { this.checkEmpty(); return; }
     const idx = this.state.players.findIndex(p => p.id === playerId);
@@ -115,7 +111,7 @@ export default class DotsAndBoxes implements Party.Server {
       this.state.players[idx].connected = false;
       this.state = Game.advancePastAfk(this.state);
       this.broadcastState();
-      this.room.storage.setAlarm(Date.now() + Math.min(ALARM_PERIOD_MS, GRACE_MS));
+      void this.ctx.storage.setAlarm(Date.now() + Math.min(ALARM_PERIOD_MS, GRACE_MS));
     }
     this.checkEmpty();
   }
@@ -123,14 +119,14 @@ export default class DotsAndBoxes implements Party.Server {
   async onAlarm() {
     const now = Date.now();
     const prevPhase = this.state.phase;
-    for (const conn of this.room.getConnections<ConnState>()) {
+    for (const conn of this.getConnections<ConnState>()) {
       const cs = conn.state;
       if (!cs) continue;
       if (now - cs.lastSeenAt > STALE_MS) {
         try { conn.close(); } catch { /* ignore */ }
       }
     }
-    const liveConns = Array.from(this.room.getConnections<ConnState>()).length;
+    const liveConns = Array.from(this.getConnections<ConnState>()).length;
     if (liveConns === 0) {
       if (!this.emptySince) this.emptySince = now;
       if (this.state.phase === 'in_progress' && now - this.emptySince > EMPTY_FINISH_MS) {
@@ -165,18 +161,27 @@ export default class DotsAndBoxes implements Party.Server {
       void this.pingStats('game_ended');
     }
 
-    await this.room.storage.setAlarm(now + ALARM_PERIOD_MS);
+    // Keep sweeping only while someone is connected or a game still needs the
+    // empty-room finish above. An idle room lets its alarm lapse so the Durable
+    // Object can be evicted instead of waking every 30s forever.
+    if (liveConns > 0 || this.state.phase === 'in_progress') {
+      await this.ctx.storage.setAlarm(now + ALARM_PERIOD_MS);
+    } else {
+      await this.ctx.storage.deleteAlarm();
+    }
   }
 
   // ---------- Handlers ----------
 
-  private handleHello(conn: Party.Connection<ConnState>, env: Envelope) {
+  private handleHello(conn: Connection<ConnState>, env: Envelope) {
     const payload = env.payload as { playerId?: string } | undefined;
     const playerId = payload?.playerId;
     if (!playerId || typeof playerId !== 'string') {
       return this.sendError(conn, ERROR_CODES.BAD_REQUEST, 'missing playerId', env.reqId);
     }
-    conn.setState({ playerId, lastSeenAt: Date.now() });
+    // Keep the rate-limit bucket: replacing the whole state here would reset
+    // tokens to undefined and silently disable the limiter for this socket.
+    conn.setState(prev => ({ ...(prev as ConnState), playerId, lastSeenAt: Date.now() }));
 
     const existing = this.state.players.find(p => p.id === playerId);
     if (existing) {
@@ -210,7 +215,7 @@ export default class DotsAndBoxes implements Party.Server {
     this.broadcastState();
   }
 
-  private handleSetProfile(conn: Party.Connection<ConnState>, env: Envelope) {
+  private handleSetProfile(conn: Connection<ConnState>, env: Envelope) {
     if (this.state.phase !== 'lobby') {
       return this.sendError(conn, ERROR_CODES.NOT_IN_LOBBY, 'profile locked', env.reqId);
     }
@@ -253,7 +258,7 @@ export default class DotsAndBoxes implements Party.Server {
       if ('error' in result) break;
       this.state = result.state;
       const phase = this.state.phase;
-      this.broadcast({
+      this.broadcastEnv({
         type: 'move',
         payload: {
           move: result.move,
@@ -263,7 +268,7 @@ export default class DotsAndBoxes implements Party.Server {
         },
       });
       if (phase === 'finished') {
-        this.broadcast({
+        this.broadcastEnv({
           type: 'game_over',
           payload: { scores: this.state.scores, winnerSeats: this.state.winnerSeats },
         });
@@ -278,18 +283,18 @@ export default class DotsAndBoxes implements Party.Server {
 
   private async pingStats(type: 'heartbeat' | 'game_ended') {
     try {
-      const ctx = (this.room as any).context;
-      const stats = ctx?.parties?.stats?.get?.('counter');
-      if (!stats) return;
-      await stats.fetch({
+      // Direct Durable Object call: this never passes through the public
+      // router, which refuses outside POSTs to the stats counter.
+      const stats = this.env.Stats.get(this.env.Stats.idFromName('counter'));
+      await stats.fetch('https://internal/parties/stats/counter', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ type, roomId: this.room.id }),
+        body: JSON.stringify({ type, roomId: this.name }),
       });
     } catch { /* never let stats errors break gameplay */ }
   }
 
-  private handleStartGame(conn: Party.Connection<ConnState>, env: Envelope) {
+  private handleStartGame(conn: Connection<ConnState>, env: Envelope) {
     const me = this.findPlayer(conn);
     if (!me) return this.sendError(conn, ERROR_CODES.BAD_REQUEST, 'unknown player', env.reqId);
     if (!me.isHost) return this.sendError(conn, ERROR_CODES.NOT_HOST, 'only host can start', env.reqId);
@@ -305,7 +310,7 @@ export default class DotsAndBoxes implements Party.Server {
     this.scheduleBotTurnIfNeeded();
   }
 
-  private handleDrawEdge(conn: Party.Connection<ConnState>, env: Envelope) {
+  private handleDrawEdge(conn: Connection<ConnState>, env: Envelope) {
     const me = this.findPlayer(conn);
     if (!me) return this.sendError(conn, ERROR_CODES.BAD_REQUEST, 'unknown player', env.reqId);
     const edge = (env.payload as { edge?: any })?.edge;
@@ -326,7 +331,7 @@ export default class DotsAndBoxes implements Party.Server {
     }
     this.state = result.state;
     const phase = this.state.phase;
-    this.broadcast({
+    this.broadcastEnv({
       type: 'move',
       payload: {
         move: result.move,
@@ -336,7 +341,7 @@ export default class DotsAndBoxes implements Party.Server {
       },
     });
     if (phase === 'finished') {
-      this.broadcast({
+      this.broadcastEnv({
         type: 'game_over',
         payload: { scores: this.state.scores, winnerSeats: this.state.winnerSeats },
       });
@@ -347,7 +352,7 @@ export default class DotsAndBoxes implements Party.Server {
     }
   }
 
-  private handleAddBot(conn: Party.Connection<ConnState>, env: Envelope) {
+  private handleAddBot(conn: Connection<ConnState>, env: Envelope) {
     const me = this.findPlayer(conn);
     if (!me) return this.sendError(conn, ERROR_CODES.BAD_REQUEST, 'unknown player', env.reqId);
     if (!me.isHost) return this.sendError(conn, ERROR_CODES.NOT_HOST, 'only host can add a bot', env.reqId);
@@ -372,7 +377,7 @@ export default class DotsAndBoxes implements Party.Server {
     this.broadcastState();
   }
 
-  private handleRemoveBot(conn: Party.Connection<ConnState>, env: Envelope) {
+  private handleRemoveBot(conn: Connection<ConnState>, env: Envelope) {
     const me = this.findPlayer(conn);
     if (!me) return this.sendError(conn, ERROR_CODES.BAD_REQUEST, 'unknown player', env.reqId);
     if (!me.isHost) return this.sendError(conn, ERROR_CODES.NOT_HOST, 'only host can remove a bot', env.reqId);
@@ -384,7 +389,7 @@ export default class DotsAndBoxes implements Party.Server {
     this.broadcastState();
   }
 
-  private handleRequestRematch(conn: Party.Connection<ConnState>, env: Envelope) {
+  private handleRequestRematch(conn: Connection<ConnState>, env: Envelope) {
     if (this.state.phase !== 'finished') {
       return this.sendError(conn, ERROR_CODES.BAD_REQUEST, 'game not finished', env.reqId);
     }
@@ -396,7 +401,7 @@ export default class DotsAndBoxes implements Party.Server {
     }
   }
 
-  private handleLeave(conn: Party.Connection<ConnState>) {
+  private handleLeave(conn: Connection<ConnState>) {
     const idx = this.state.players.findIndex(p => p.id === conn.state?.playerId);
     if (idx < 0) return;
     if (this.state.phase === 'lobby') {
@@ -413,7 +418,7 @@ export default class DotsAndBoxes implements Party.Server {
 
   // Token-bucket rate limit. Returns false if the conn is over budget — in
   // that case the message is dropped (and the conn closed after repeat abuse).
-  private consumeToken(conn: Party.Connection<ConnState>): boolean {
+  private consumeToken(conn: Connection<ConnState>): boolean {
     const cs = conn.state;
     if (!cs) return true;
     const now = Date.now();
@@ -434,14 +439,14 @@ export default class DotsAndBoxes implements Party.Server {
     return true;
   }
 
-  private touchConn(conn: Party.Connection<ConnState>) {
+  private touchConn(conn: Connection<ConnState>) {
     const cs = conn.state;
     if (cs) conn.setState({ ...cs, lastSeenAt: Date.now() });
     const me = this.findPlayer(conn);
     if (me) me.lastSeenAt = Date.now();
   }
 
-  private findPlayer(conn: Party.Connection<ConnState>): PlayerProfile | undefined {
+  private findPlayer(conn: Connection<ConnState>): PlayerProfile | undefined {
     const pid = conn.state?.playerId;
     if (!pid) return undefined;
     return this.state.players.find(p => p.id === pid);
@@ -475,24 +480,24 @@ export default class DotsAndBoxes implements Party.Server {
     return { rows, cols, maxPlayers };
   }
 
-  private sendTo(conn: Party.Connection, env: Envelope) {
+  private sendTo(conn: Connection, env: Envelope) {
     try { conn.send(JSON.stringify(env)); } catch { /* ignore */ }
   }
 
-  private broadcast(env: Envelope) {
-    this.room.broadcast(JSON.stringify(env));
+  private broadcastEnv(env: Envelope) {
+    this.broadcast(JSON.stringify(env));
   }
 
   private broadcastState() {
-    this.broadcast({ type: 'state', payload: { state: this.state } });
+    this.broadcastEnv({ type: 'state', payload: { state: this.state } });
   }
 
-  private sendError(conn: Party.Connection, code: ErrorCode, message: string, reqId?: string) {
+  private sendError(conn: Connection, code: ErrorCode, message: string, reqId?: string) {
     this.sendTo(conn, { type: 'error', payload: { code, message, reqId } });
   }
 
   private checkEmpty() {
-    const live = Array.from(this.room.getConnections<ConnState>()).length;
+    const live = Array.from(this.getConnections<ConnState>()).length;
     if (live === 0) this.emptySince = Date.now();
   }
 }

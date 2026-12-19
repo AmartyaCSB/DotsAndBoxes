@@ -5,13 +5,14 @@ A real-time multiplayer Dots and Boxes game for 2–4 players, web-only. Target 
 ## Architecture overview
 
 - **Frontend:** Static site on Vercel at `dotsandboxes.aeonic.earth`. Vanilla TypeScript + HTML + SVG — no React, no framework, this is small enough to keep dependency-free on the frontend.
-- **Backend:** PartyKit (Cloudflare Durable Objects under the hood). One server instance per game room. The room holds authoritative game state in memory and broadcasts state changes over WebSocket to all connected players.
-- **DNS:** `aeonic.earth` is at Porkbun. The subdomain `dotsandboxes` is a CNAME to `cname.vercel-dns.com`. PartyKit lives at its own `<project>.<user>.partykit.dev` URL — no custom domain needed at this scale.
+- **Backend:** PartyServer (`partyserver`) on Cloudflare Workers + Durable Objects, deployed with `wrangler` to the user's own Cloudflare account. (It ran on hosted PartyKit until that platform shut down on 2026-10-23.) One server instance per game room. The room holds authoritative game state in memory and broadcasts state changes over WebSocket to all connected players.
+- **DNS:** `aeonic.earth` is at Porkbun. The subdomain `dotsandboxes` is a CNAME to `cname.vercel-dns.com`. The Worker lives at its own `dotsandboxes.<subdomain>.workers.dev` URL — no custom domain needed at this scale.
 - **No database.** Games are ephemeral. State lives only in the Durable Object's memory; when the room goes idle (no connections for ~10 minutes), the DO is reclaimed and the state vanishes. This is the desired behavior, not a limitation.
 
 ## Tech stack
 
-- **PartyKit** (`partykit`, `partysocket`) — server framework + reconnecting WebSocket client
+- **PartyServer** (`partyserver`) + **PartySocket** (`partysocket`) — Durable Object server framework + reconnecting WebSocket client
+- **Wrangler** — local dev (`wrangler dev`) and deploys. Pinned to 4.172.1: later releases need Node ≥ 22.19.
 - **TypeScript** everywhere
 - **No framework on the frontend.** Build with `esbuild` or `tsc` directly, output to `public/dist/`. Keep the bundle under 50 KB gzipped.
 - **No database, no auth provider, no analytics.** Player identity is a UUID stored in `localStorage`; that's it.
@@ -22,6 +23,10 @@ A real-time multiplayer Dots and Boxes game for 2–4 players, web-only. Target 
 dotsandboxes/
   party/
     index.ts        Server (one Durable Object per room)
+    stats.ts        Singleton games-played counter (/parties/stats/counter)
+    worker.ts       Worker entry: origin check + routePartykitRequest
+    env.ts          Worker bindings type
+    tsconfig.json   Worker-side type checking (npx tsc -p party)
     game.ts         Pure game logic (no I/O, fully testable)
     types.ts        Shared types — IMPORT FROM HERE on both sides
   public/
@@ -32,7 +37,7 @@ dotsandboxes/
       ui.ts         SVG board rendering (adapted from existing index.html)
       lobby.ts      Lobby panel and profile setup
       url.ts        Room id encode/decode helpers
-  partykit.json     PartyKit config (party path, vars, alarms)
+  wrangler.jsonc    Worker config: DO bindings `Main` → /parties/main, `Stats` → /parties/stats
   package.json
   tsconfig.json
   vercel.json       Static deploy config + cache headers
@@ -148,7 +153,7 @@ Implement these in `party/game.ts` as pure functions over `GameState`. No `party
 1. User visits `dotsandboxes.aeonic.earth`. Landing page shows two buttons: **Create room** and **Join room**.
 2. **Create room** → client generates a 6-char room id (lowercase alphanumeric, exclude ambiguous `0oilq`), navigates to `/room.html?id=<roomId>`. The user becomes host on first connect.
 3. **Join room** → input field for room id, then same navigation. Or the user follows a shared link `https://dotsandboxes.aeonic.earth/room.html?id=<roomId>`.
-4. On `room.html` load: read `id` from URL, generate or read `playerId` from `localStorage`, connect to PartyKit at `wss://<project>.<user>.partykit.dev/parties/main/<roomId>`, send `hello`.
+4. On `room.html` load: read `id` from URL, generate or read `playerId` from `localStorage`, connect to the Worker at `wss://dotsandboxes.<subdomain>.workers.dev/parties/main/<roomId>`, send `hello`.
 5. Server sends `welcome`. Client renders lobby panel: list of players, color swatches, name input, "Ready" indicator, and (for host) game config (rows, cols, max players) plus a **Start game** button.
 6. On `start_game` (host only, with ≥ 2 players named), server broadcasts a new `state` with `phase: 'in_progress'`. Clients hide the lobby and render the board.
 
@@ -173,13 +178,13 @@ Two mechanisms work together:
    - For each connection where `now - lastSeenAt > 90_000`, close the socket. The `onClose` handler runs the disconnect path above.
    - If the room has been empty of connections for > 5 minutes and phase is `lobby` or `finished`, no further action needed — let Cloudflare reclaim the DO naturally.
    - If `in_progress` and zero connected players for > 5 minutes, transition phase to `finished` with no winner. Future connections see a clean lobby.
-   - Re-schedule the alarm for `now + 60_000`.
+   - Re-schedule the alarm only while someone is connected or a game is `in_progress`; otherwise delete it. The alarm is armed in `onConnect`, never in `onStart` (an alarm wake-up runs `onStart` too, so arming there would wake every idle room forever and bill it).
 
 Implementation lives in `party/index.ts`'s `onAlarm` method.
 
-## PartyKit server skeleton
+## Server skeleton
 
-`party/index.ts` extends `Server` from `partyserver`:
+`party/index.ts` extends `Server` from `partyserver`. `party/worker.ts` is the Worker entry: it re-exports the Durable Object classes and routes `/parties/<binding>/<name>` with `routePartykitRequest`, rejecting WebSocket upgrades from unknown origins and outside POSTs to the stats counter. Rooms reach the stats counter directly through the `Stats` binding.
 
 ```ts
 import { Server, type Connection, type ConnectionContext } from "partyserver";
@@ -240,7 +245,7 @@ Optimistic UI: when the user clicks an edge, render it immediately in a "pending
 ## Things NOT to do
 
 - Don't add a database. Don't add Redis. Don't add user accounts.
-- Don't try to host the WebSocket on Vercel — it can't. PartyKit only.
+- Don't try to host the WebSocket on Vercel — it can't. Cloudflare Workers (PartyServer) only.
 - Don't put game logic in `index.ts`; it goes in `game.ts`.
 - Don't broadcast the full state on every move; use the `move` delta. (Full snapshots on lobby changes only.)
 - Don't let clients trust each other. Every message from a client must be validated server-side.
@@ -250,20 +255,21 @@ Optimistic UI: when the user clicks an edge, render it immediately in a "pending
 
 ```
 npm install
-npm run dev          # runs partykit dev (local server on :1999) + esbuild watch on public/src
+npm run dev          # runs wrangler dev (local server on :1999) + esbuild watch on public/src
 ```
 
-Open two browser windows to `http://localhost:1999` to simulate two players. PartyKit dev server proxies and serves both the API and (optionally) the static assets, but for production we split: PartyKit hosts only the WebSocket; Vercel serves the static frontend.
+Open two browser windows to `http://localhost:1999` to simulate two players. In dev, `wrangler dev --assets public` serves both the WebSocket API and the static assets, but for production we split: the Worker hosts only the WebSocket (no assets are deployed); Vercel serves the static frontend.
 
 ## Deployment
 
-### PartyKit (game server)
+### Cloudflare Worker (game server)
 
 ```
-npx partykit deploy
+npx wrangler login       # first time only
+npm run deploy:party     # wrangler deploy
 ```
 
-First time: it'll prompt for login, create the project under your account, and return a URL like `https://dotsandboxes.amartya.partykit.dev`. Set `PARTYKIT_HOST=dotsandboxes.amartya.partykit.dev` in Vercel's environment variables so the frontend knows where to connect.
+It returns a URL like `https://dotsandboxes.<subdomain>.workers.dev`. Set `PARTYKIT_HOST=dotsandboxes.<subdomain>.workers.dev` in Vercel's environment variables so the frontend knows where to connect (the variable name predates the migration), and allow that host in the CSP `connect-src` in `vercel.json`.
 
 ### Vercel (frontend)
 
@@ -274,7 +280,7 @@ git push origin main
 Vercel auto-builds and deploys. In the project settings:
 1. **Build command:** `npm run build` (runs esbuild on `public/src/*.ts`, outputs to `public/dist/`).
 2. **Output directory:** `public`.
-3. **Environment variables:** `PARTYKIT_HOST=dotsandboxes.amartya.partykit.dev` (or whatever PartyKit gave you).
+3. **Environment variables:** `PARTYKIT_HOST=dotsandboxes.<subdomain>.workers.dev` (the Worker host).
 4. **Domains:** add `dotsandboxes.aeonic.earth`. Vercel will display the required DNS record.
 
 ### DNS (Porkbun)
@@ -289,7 +295,7 @@ Wait 1–5 minutes for propagation. Vercel auto-issues an SSL certificate. Exist
 
 ## Why these choices
 
-- **Why PartyKit and not raw Cloudflare Workers + Durable Objects?** PartyKit is a thin wrapper that handles room routing, connection lifecycle, and WebSocket boilerplate. At this scale the wrapper is pure win; if we ever needed to drop down we could, since it deploys to Cloudflare Workers anyway.
+- **Why PartyServer and not raw Durable Objects?** PartyServer is a thin wrapper that handles room routing, connection lifecycle, and WebSocket boilerplate. At this scale the wrapper is pure win. It is the successor to hosted PartyKit, so the client (`partysocket`) and URL scheme stayed the same through the migration.
 - **Why no framework on the frontend?** The UI is one SVG board plus a small lobby panel. React or Vue would be more code than the app itself. Vanilla TypeScript keeps the bundle tiny and the mental model simple.
 - **Why no database?** Games are ephemeral and at 100 weekly players, persistence buys nothing. The "profiles vanish on inactivity" requirement is satisfied for free by DO hibernation.
 - **Why server-authoritative?** Multiplayer turn-based games are trivially exploitable client-side ("I just claimed all the boxes"). The server validates every move. There's no scenario where this is worth skimping on.

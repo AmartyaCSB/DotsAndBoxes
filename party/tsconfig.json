@@ -1,0 +1,12 @@
+{
+  // Worker-side type checking: `npx tsc -p party`. The root tsconfig covers the
+  // browser client plus the shared, runtime-agnostic files (types.ts, game.ts).
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022"],
+    "types": ["@cloudflare/workers-types"],
+    "noEmit": true
+  },
+  "include": ["./**/*.ts"],
+  "exclude": ["./game.test.ts"]
+}
